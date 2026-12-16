@@ -1,0 +1,272 @@
+-- CIS 9440 PTA | Fall 2026 | Group 13 | Milestone 5
+-- Analytical SQL queries supplied by Ryan Feryo.
+-- Google BigQuery (GoogleSQL). Run in project ryanferyo-cis-9440-baruch.
+
+-- QUERY 1: 311 complaint rate versus average inspection score
+-- Select distinct inspection records to avoid weighting scores by violation count.
+-- Aggregate by ZIP, year and quarter, then compare the average inspection score
+-- with complaints per 100 distinct inspected restaurants in matched groups.
+
+CREATE OR REPLACE TABLE `ryanferyo-cis-9440-baruch.group_13_data_visualization.311_complaint_rate_vs_avg_inspection_score` as
+  
+-- One row per distinct combination of inspection and selected attributes.
+  WITH inspections AS (
+  SELECT DISTINCT
+  g.zip_code AS zip_code,
+  d.year AS year,
+  d.quarter AS quarter,
+  f.inspection_key,
+  f.restaurant_key,
+  CAST(i.score AS FLOAT64) AS score
+  FROM `group_13_warehouse_marts.fact_restaurant_violation` f
+  JOIN `group_13_warehouse_marts.dim_date` d
+    ON f.inspection_date_key = d.date_key
+  JOIN `group_13_warehouse_marts.dim_geography` g
+    ON f.geography_key = g.geography_key
+  JOIN `group_13_warehouse_marts.dim_inspection` i 
+    ON f.inspection_key = i.inspection_key
+  WHERE zip_code IS NOT NULL
+  ),
+
+-- Group by ZIP code, year and quarter.
+  inspection_stats_by_zip_quarter AS (
+  SELECT
+    zip_code,
+    year,
+    quarter,
+    COUNT(DISTINCT restaurant_key) AS total_restaurants,
+    ROUND(AVG(score), 2) AS avg_inspection_score
+  FROM inspections
+  GROUP BY zip_code, year, quarter
+),
+
+complaint_counts_by_zip_quarter AS (
+  SELECT
+  g.zip_code AS zip_code,
+  d.year AS year,
+  d.quarter AS quarter,
+  COUNT(*) AS total_complaints
+  FROM `group_13_warehouse_marts.fact_311_complaint` c
+  JOIN `group_13_warehouse_marts.dim_date` d
+    ON c.created_date_key = d.date_key
+  JOIN `group_13_warehouse_marts.dim_geography` g
+    ON c.geography_key = g.geography_key
+  WHERE g.zip_code IS NOT NULL
+  GROUP BY zip_code, year, quarter
+
+)
+
+SELECT
+ccq.zip_code,
+ccq.year,
+ccq.quarter,
+ccq.total_complaints,
+isq.total_restaurants,
+ROUND(SAFE_DIVIDE(ccq.total_complaints, isq.total_restaurants) * 100, 3) AS complaints_per_100_restaurants,
+isq.avg_inspection_score
+FROM complaint_counts_by_zip_quarter ccq
+JOIN inspection_stats_by_zip_quarter isq
+ ON ccq.zip_code = isq.zip_code
+ AND ccq.year = isq.year 
+ AND ccq.quarter = isq.quarter
+ ORDER BY ccq.zip_code, ccq.year, ccq.quarter;
+
+-- QUERY 2: Complaint versus violation type
+-- Map complaint types and violation codes to shared issue groups using
+-- AI-assisted mappings (see group citations). Compare matched groups by ZIP,
+-- year and quarter and provide totals for category-share calculations.
+-- Also supports complaint trends for the retained subset.
+
+CREATE OR REPLACE TABLE `ryanferyo-cis-9440-baruch.group_13_data_visualization.complaint_vs_violation_type` AS
+
+WITH complaints_by_group AS (
+  SELECT
+    g.zip_code AS zip_code,
+    d.year AS year,
+    d.quarter AS quarter,
+    -- AI-assisted complaint category mapping.
+    CASE
+      WHEN p.problem_type IN ('Rodents/Insects/Garbage', 'Pesticide', 'Pet/Animal', 'Odor', 'Sewage')
+        THEN 'Pests & Sanitation'
+      WHEN p.problem_type IN ('Food Temperature', 'Food Protection', 'Food Spoiled', 'Food Contaminated',
+                              'Food Contains Foreign Object', 'Milk Not Pasteurized',
+                              'Toxic Chemical/Material', 'Food Preparation Location')
+        THEN 'Food Handling & Safety'
+      WHEN p.problem_type IN ('Bare Hands in Contact w/ Food', 'Food Worker Hygiene', 'Food Worker Illness',
+                              'Food Worker Activity', 'Handwashing')
+        THEN 'Worker Hygiene'
+      WHEN p.problem_type IN ('Kitchen/Food Prep Area', 'Dishwashing/Utensils', 'Facility Construction',
+                              'Plumbing', 'Lighting', 'Ventilation', 'Toilet Facility', 'Water')
+        THEN 'Facility & Equipment'
+      WHEN p.problem_type IN ('Allergy Information', 'Letter Grading', 'Sign', 'Sodium Warning',
+                              'Permit/License/Certificate', 'No Permit or License')
+        THEN 'Signage & Permits'
+      ELSE 'Other'
+    END AS issue_group,
+    COUNT(*) AS complaints
+  FROM `group_13_warehouse_marts.fact_311_complaint` c
+  JOIN `group_13_warehouse_marts.dim_date` d
+    ON c.created_date_key = d.date_key
+  JOIN `group_13_warehouse_marts.dim_geography` g
+    ON c.geography_key = g.geography_key
+  LEFT JOIN `group_13_warehouse_marts.dim_problem_detail` p
+    ON c.problem_detail_key = p.problem_detail_key
+  WHERE 
+  g.zip_code IS NOT NULL
+GROUP BY zip_code, year, quarter, issue_group
+),
+
+violations_by_group AS (
+  SELECT
+    g.zip_code AS zip_code,
+    d.year AS year,
+    d.quarter AS quarter,
+    -- AI-assisted violation code mapping to the same issue groups.
+    CASE
+      WHEN v.violation_code IN ('04K', '04L', '04M', '04N', '04O', '04F', '05A',
+                                '08A', '08B', '08C', '22A', '28-01', '28-06')
+        THEN 'Pests & Sanitation'
+      WHEN v.violation_code IN ('04B', '04C', '04D', '05D', '06A', '06B')
+        THEN 'Worker Hygiene'
+      WHEN v.violation_code IN ('03E', '05B', '05C', '05E', '05F', '05H', '06D', '06E', '06F', '09C',
+                                '10A', '10B', '10C', '10D', '10F', '10G', '10H', '10I',
+                                '22C', '22E', '28-03', '28-04')
+        THEN 'Facility & Equipment'
+      WHEN v.violation_code IN ('04A', '07A', '09E', '10J', '22G')
+        OR LEFT(v.violation_code, 2) IN ('15', '16', '18', '19', '20')
+        THEN 'Signage & Permits'
+      WHEN LEFT(v.violation_code, 2) IN ('02', '03')
+        OR v.violation_code IN ('04E', '04H', '04I', '04J', '04P', '06C', '06G', '06H', '06I',
+                                '09A', '09B', '09D', '10E', '28-05', '28-07')
+        THEN 'Food Handling & Safety'
+      ELSE 'Other'
+    END AS issue_group,
+    COUNT(*) AS violations
+  FROM `group_13_warehouse_marts.fact_restaurant_violation` f
+  JOIN `group_13_warehouse_marts.dim_date` d
+    ON f.inspection_date_key = d.date_key
+  JOIN `group_13_warehouse_marts.dim_geography` g
+    ON f.geography_key = g.geography_key
+  JOIN `group_13_warehouse_marts.dim_violation` v
+    ON f.violation_key = v.violation_key
+  WHERE g.zip_code IS NOT NULL
+GROUP BY zip_code, year, quarter, issue_group
+),
+
+joined AS (
+  SELECT
+c.zip_code,
+c.year,
+c.quarter,
+c.issue_group,
+c.complaints,
+v.violations
+FROM complaints_by_group c
+JOIN violations_by_group v
+ON c.zip_code = v.zip_code
+  AND c.year = v.year
+  AND c.quarter = v.quarter
+  AND c.issue_group = v.issue_group
+),
+
+-- Totals include matched issue groups only; unmatched groups are excluded.
+totals AS (
+  SELECT
+  zip_code,
+  year,
+  quarter,
+  SUM(complaints) AS total_complaints_zip_quarter,
+  SUM(violations) AS total_violations_zip_quarter
+FROM joined
+GROUP BY zip_code, year, quarter
+)
+
+SELECT
+  j.*,
+  t.total_complaints_zip_quarter,
+  t.total_violations_zip_quarter
+FROM joined j
+JOIN totals t
+  ON j.zip_code = t.zip_code
+  AND j.year = t.year
+  AND j.quarter = t.quarter
+WHERE t.total_complaints_zip_quarter >= 10
+  AND t.total_violations_zip_quarter >= 10;
+
+-- QUERY 3: Complaints and violations per 100 inspected restaurants
+-- Aggregate separately by ZIP, year and quarter, then join matching groups.
+-- Calculate normalized rates, indices relative to the mean retained ZIP-quarter
+-- rates, and discrepancy (violation index minus complaint index).
+-- Supports the scatter plot and discrepancy map. Year and quarter are retained.
+
+CREATE OR REPLACE TABLE `ryanferyo-cis-9440-baruch.group_13_data_visualization.complaints_vs_violations_per_100_restaurants` AS
+
+WITH inspection_status_by_zip_quarter AS(
+  SELECT
+  g.zip_code AS zip_code,
+  d.year AS year,
+  d.quarter AS quarter,
+  COUNT(DISTINCT f.restaurant_key) AS total_restaurants,
+  COUNT(DISTINCT f.inspection_key) AS total_inspections,
+  COUNT(f.violation_key) AS total_violations
+
+FROM `group_13_warehouse_marts.fact_restaurant_violation` f
+JOIN `group_13_warehouse_marts.dim_date` d
+  ON f.inspection_date_key = d.date_key
+JOIN `group_13_warehouse_marts.dim_geography`g
+  ON f.geography_key = g.geography_key
+WHERE g.zip_code IS NOT NULL
+GROUP BY zip_code, year, quarter
+),
+
+complaint_counts_by_zip_quarter AS (
+  SELECT
+  g.zip_code AS zip_code,
+  d.year AS year,
+  d.quarter AS quarter,
+  COUNT(*) AS total_complaints
+FROM `group_13_warehouse_marts.fact_311_complaint` c
+JOIN `group_13_warehouse_marts.dim_date` d
+  ON c.created_date_key = d.date_key
+JOIN `group_13_warehouse_marts.dim_geography` g
+  ON c.geography_key = g.geography_key
+WHERE g.zip_code IS NOT NULL
+GROUP BY zip_code, year, quarter
+),
+
+-- Calculate rates for matched ZIP-quarter groups with over 10 restaurants.
+zip_rates AS (
+SELECT
+ccq.zip_code,
+ccq.year,
+ccq.quarter,
+ccq.total_complaints,
+isq.total_violations,
+isq.total_restaurants,
+isq.total_inspections,
+ROUND(SAFE_DIVIDE(ccq.total_complaints, isq.total_restaurants) * 100, 3) AS complaints_per_100_restaurants,
+ROUND(SAFE_DIVIDE(isq.total_violations, isq.total_restaurants) * 100, 3) AS violations_per_100_restaurants
+FROM complaint_counts_by_zip_quarter ccq
+JOIN inspection_status_by_zip_quarter isq
+  ON ccq.zip_code = isq.zip_code
+  AND ccq.year = isq.year
+  AND ccq.quarter = isq.quarter
+WHERE isq.total_restaurants > 10
+)
+
+-- Positive discrepancy indicates a higher relative violation index than complaint index;
+-- negative discrepancy indicates the reverse. This does not establish missed violations.
+SELECT
+  z.zip_code,
+  z.year,
+  z.quarter,
+  z.total_complaints,
+  z.total_violations,
+  z.total_restaurants,
+  z.total_inspections,
+  ROUND(z.complaints_per_100_restaurants, 3) AS complaints_per_100_restaurants,
+  ROUND(z.violations_per_100_restaurants, 3) AS violations_per_100_restaurants,
+  ROUND(z.complaints_per_100_restaurants / (SELECT AVG(complaints_per_100_restaurants) FROM zip_rates), 3) AS complaint_index,
+  ROUND(z.violations_per_100_restaurants / (SELECT AVG(violations_per_100_restaurants) FROM zip_rates), 3) AS violation_index,
+  ROUND(z.violations_per_100_restaurants / (SELECT AVG(violations_per_100_restaurants) FROM zip_rates) - z.complaints_per_100_restaurants / (SELECT AVG(complaints_per_100_restaurants) FROM zip_rates), 3) AS discrepancy
+  FROM zip_rates z;
